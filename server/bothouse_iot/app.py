@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import re
 import time
 import uuid
@@ -54,6 +55,7 @@ class App:
         self.xz = XiaozhiServer({b.device: b.role for b in cfg.boards}, token=cfg.token, port=cfg.port, host=cfg.listen,
                                 keys={b.device: b.key for b in cfg.boards if b.key}, require_key=cfg.require_key,
                                 public_url=cfg.public_url, on_receipt=self._on_receipt, log=self.log)
+        self.latest_dial_stats: dict[str, dict[str, str | int | float]] = {}
         self.xz.on_notify = self._on_board_notify
         if cfg.firmware:
             self.xz.firmware = cfg.rel(cfg.firmware)
@@ -352,7 +354,37 @@ class App:
 
     # ---------- 放音 ----------
     def _on_board_notify(self, role: str | None, payload: dict) -> None:
-        if role is None or payload.get("method") != "notifications/bothouse_touch":
+        if role is None:
+            return
+        method = payload.get("method")
+        if method == "notifications/rh_dial_stats":
+            params = payload.get("params")
+            if not isinstance(params, dict):
+                self.log(f"[dial-stats] {role} invalid report")
+                return
+            stats: dict[str, str | int | float] = {}
+            for key in ("secs", "fps", "timer_hz", "render_ms", "anim_fps", "decode_ms"):
+                value = params.get(key)
+                if ((type(value) is int or type(value) is float and math.isfinite(value))
+                        and value >= 0):
+                    stats[key] = value
+            for key in ("heap_internal", "psram_free"):
+                value = params.get(key)
+                if type(value) is int and value >= 0:
+                    stats[key] = value
+            has_metrics = bool(stats)
+            for key in ("state", "why"):
+                value = params.get(key)
+                if isinstance(value, str):
+                    stats[key] = value
+            record = json.dumps(stats, separators=(",", ":"))
+            if has_metrics:
+                self.latest_dial_stats[role] = stats
+                self.log(f"[dial-stats] {role} {record}")
+            else:
+                self.log(f"[dial-stats] {role} invalid report {record}")
+            return
+        if method != "notifications/bothouse_touch":
             return
         params = payload.get("params") or {}
         key = params.get("key") if isinstance(params, dict) else None

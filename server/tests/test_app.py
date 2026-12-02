@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 from pathlib import Path
 
@@ -142,6 +143,66 @@ def test_touch_notification_maps_each_key_to_conversation(tmp_path):
     a._on_board_notify("ju", {"method": "notifications/bothouse_touch", "params": {"key": 5}})
     a._on_board_notify("ju", {"method": "notifications/bothouse_touch", "params": {"key": 6}})
     assert lines == ["[touch] ju 键 5 → conversation", "[touch] 忽略 ju 的无效触摸键事件"]
+
+
+@pytest.mark.parametrize("animation", [
+    {},
+    {"anim_fps": 15.0, "decode_ms": 3.2, "psram_free": 2000000},
+])
+def test_dial_stats_logs_and_keeps_report(tmp_path, animation):
+    lines = []
+    a = App(load(cfg(tmp_path)), log=lines.append)
+    stats = {
+        "state": "idle", "why": "periodic", "secs": 30.0, "fps": 24.5,
+        "timer_hz": 30.0, "render_ms": 1.8, "heap_internal": 98000, **animation,
+    }
+    a._on_board_notify("ju", {"method": "notifications/rh_dial_stats", "params": stats})
+
+    line, = lines
+    prefix = "[dial-stats] ju "
+    assert line.startswith(prefix)
+    assert json.loads(line.removeprefix(prefix)) == stats
+    assert a.latest_dial_stats == {"ju": stats}
+
+
+def test_dial_stats_replaces_only_the_reporting_roles_snapshot(tmp_path):
+    lines = []
+    a = App(load(cfg_with_stt(tmp_path)), log=lines.append)
+    method = "notifications/rh_dial_stats"
+    a._on_board_notify("ju", {"method": method, "params": {"state": "idle", "anim_fps": 20}})
+    a._on_board_notify("jingyu", {"method": method, "params": {"state": "thinking", "fps": 10}})
+    a._on_board_notify("ju", {"method": method, "params": {
+        "state": "speaking", "fps": 0, "heap_internal": True, "timer_hz": "30",
+        "secs": float("nan"), "decode_ms": float("inf"), "psram_free": 1.5, "render_ms": -1,
+        "unknown": 5,
+    }})
+    a._on_board_notify(None, {"method": method, "params": {"fps": 30}})
+
+    latest = {"state": "speaking", "fps": 0}
+    assert a.latest_dial_stats == {
+        "ju": latest,
+        "jingyu": {"state": "thinking", "fps": 10},
+    }
+    assert len(lines) == 3
+    assert json.loads(lines[-1].removeprefix("[dial-stats] ju ")) == latest
+
+
+@pytest.mark.parametrize("fields", [
+    {},
+    {"params": ["not an object"]},
+    {"params": {"state": "idle", "fps": "invalid", "why": False}},
+])
+def test_dial_stats_malformed_report_preserves_latest(tmp_path, fields):
+    lines = []
+    a = App(load(cfg(tmp_path)), log=lines.append)
+    method = "notifications/rh_dial_stats"
+    stats = {"state": "idle", "fps": 25}
+    a._on_board_notify("ju", {"method": method, "params": stats})
+    a._on_board_notify("ju", {"method": method, **fields})
+
+    assert a.latest_dial_stats == {"ju": stats}
+    assert len(lines) == 2
+    assert lines[-1].startswith("[dial-stats] ju invalid report")
 
 
 def test_playback_echo_match_catches_recent_speech_tail(tmp_path):
