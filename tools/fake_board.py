@@ -41,6 +41,9 @@ class FakeXiaozhi:
         self._task: asyncio.Task | None = None
         self.volume = 70   # 固件默认音量（main/audio/audio_codec.h 第 64 行 output_volume_ = 70）
         self.mcp_answer = True   # False：不回 MCP（模拟老固件 / 没回包）
+        self.ignore_volume_write = False
+        self.start_received = asyncio.Event()
+        self.stop_received = asyncio.Event()
         self.elf_sha256 = "00" * 32   # self.get_system_info 报的固件 elf_sha256
         self.upgrades: list[str] = []   # 主机让它 self.upgrade_firmware 的地址
         self.display: dict | None = None   # hello 里的 "display"（新固件才有，conest firmware/dial 的 ScreenProfile）
@@ -56,8 +59,10 @@ class FakeXiaozhi:
 
     async def connect(self, timeout: float = 5.0, autoping: bool = True) -> dict:
         """autoping=False：收到 ping 不回 pong，模拟断电、掉 Wi-Fi 后的半开连接（单测心跳用）。"""
-        if self.ota_reply is None:
+        if self.ota_reply is None or self.http is None:
             await self.ota()
+        self.start_received.clear()
+        self.stop_received.clear()
         ws_cfg = self.ota_reply["websocket"]
         headers = {"Protocol-Version": str(self.version), "Device-Id": self.device, "Client-Id": self.client}
         if ws_cfg.get("token"):
@@ -90,6 +95,10 @@ class FakeXiaozhi:
             if m.type == aiohttp.WSMsgType.TEXT:
                 d = json.loads(m.data)
                 self.got.append((time.monotonic(), "json", d))
+                if d.get("type") == "tts" and d.get("state") == "start":
+                    self.start_received.set()
+                if d.get("type") == "tts" and d.get("state") == "stop":
+                    self.stop_received.set()
                 if d.get("type") == "mcp" and self.mcp_answer:
                     await self._mcp(d.get("payload") or {})
             elif m.type == aiohttp.WSMsgType.BINARY:
@@ -111,7 +120,8 @@ class FakeXiaozhi:
             self.upgrades.append(args["url"])
             out = {"result": {"content": [{"type": "text", "text": "true"}], "isError": False}}
         elif name == "self.audio_speaker.set_volume" and isinstance(args.get("volume"), int) and 0 <= args["volume"] <= 100:
-            self.volume = args["volume"]
+            if not self.ignore_volume_write:
+                self.volume = args["volume"]
             out = {"result": {"content": [{"type": "text", "text": "true"}], "isError": False}}
         else:
             out = {"error": {"code": -32602, "message": "bad call"}}

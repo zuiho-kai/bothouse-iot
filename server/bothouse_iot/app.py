@@ -22,6 +22,7 @@ import aiohttp
 
 from . import speech
 from .config import Config
+from .control import LocalControl
 from .dial import Dial
 from .mic import BoardMic
 from .release import DEFAULT_ASSET, ReleaseFirmware
@@ -50,6 +51,9 @@ class App:
         self.cfg = cfg
         self.log = log or (lambda s: print(time.strftime("%H:%M:%S ") + s, flush=True))
         self.boards = cfg.by_role()
+        self.control = LocalControl(self, cfg.control_socket) if cfg.control_socket else None
+        self._play_epoch: dict[str, int] = defaultdict(int)
+        self._speakers: list[asyncio.Task] = []
         self.wake = Words([(b.role, b.name) for b in cfg.boards])
         self.xz = XiaozhiServer({b.device: b.role for b in cfg.boards}, token=cfg.token, port=cfg.port, host=cfg.listen,
                                 keys={b.device: b.key for b in cfg.boards if b.key}, require_key=cfg.require_key,
@@ -78,6 +82,7 @@ class App:
         self._subtitle: dict[str, str] = defaultdict(str)
         self._busy: set[str] = set()      # 正在合成或播放的角色（表盘不在这期间回待机）
         self._stop = asyncio.Event()
+        self._closed = False
         # 语音默认交给 bothouse；发现 bothouse 没配转写 / 合成时退到本机命令，直到下次重新注册
         self._local_stt = cfg.stt == "command"
         self._local_tts = cfg.tts == "command"
@@ -92,14 +97,22 @@ class App:
 
     # ---------- 起停 ----------
     async def run(self) -> None:
+        try:
+            await self.start_devices()
+            if self.release is not None:
+                asyncio.ensure_future(self.release.run(self._stop))
+            await self._bothouse_loop()
+        finally:
+            await self.close()
+
+    async def start_devices(self) -> None:
         self.loop = asyncio.get_running_loop()
         await self.xz.start()
         for role in self.boards:
             self._queues[role] = asyncio.Queue()
-            asyncio.ensure_future(self._speaker(role))
-        if self.release is not None:
-            asyncio.ensure_future(self.release.run(self._stop))
-        await self._bothouse_loop()
+            self._speakers.append(asyncio.create_task(self._speaker(role)))
+        if self.control:
+            await self.control.start()
 
     def _new_firmware(self, path, tag: str) -> None:
         """Release 里有了新固件：换上，在线的板子各查一次（不一样就让它在空闲时升级）。"""
@@ -111,7 +124,16 @@ class App:
         self._stop.set()
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         self.stop()
+        if self.control:
+            await self.control.close()
+        for speaker in self._speakers:
+            speaker.cancel()
+        await asyncio.gather(*self._speakers, return_exceptions=True)
+        self._speakers.clear()
         if self.ws is not None:
             await self.ws.close()
         self.mic.close()
@@ -366,16 +388,36 @@ class App:
         if fut is not None and not fut.done():
             fut.set_result(result)
 
+    def stop_playback(self, role: str) -> None:
+        self._play_epoch[role] += 1
+        timer = self._audio_wait.pop(role, None)
+        if timer:
+            timer.cancel()
+        self._subtitle.pop(role, None)
+        queue = self._queues[role]
+        while not queue.empty():
+            queue.get_nowait()
+        board = self.xz.by_role[role]
+        self.xz.stop_board(board)
+        if self._playing and self._playing[0] == role:
+            play_id = self._playing[1]
+            board.cancelled.add(play_id)
+            self._on_receipt(play_id, "stopped")
+        self._busy.discard(role)
+        self.dial.set(role, "idle")
+
     async def _speaker(self, role: str) -> None:
         q = self._queues[role]
         while True:
             text, audio = await q.get()
+            epoch = self._play_epoch[role]
             self._busy.add(role)
             try:
                 if audio is None:
                     audio = await asyncio.get_running_loop().run_in_executor(
                         None, speech.synth, speech.tts_cmd(self.cfg.tts_command), text)
-                await self.play(role, text, audio)
+                if epoch == self._play_epoch[role]:
+                    await self.play(role, text, audio)
             except Exception as e:
                 self.log(f"[speak] {role} 这句没播成：{e!r}")
             if q.empty():
@@ -384,16 +426,21 @@ class App:
 
     async def play(self, role: str, text: str, audio: bytes) -> str:
         """推一段音频（任何 ffmpeg 读得懂的格式）给 role 的板子，等它播完。返回回执。"""
+        epoch = self._play_epoch[role]
         async with self._speaker_lock:
+            if epoch != self._play_epoch[role]:
+                return "stopped"
             pid = uuid.uuid4().hex
             fut = asyncio.get_running_loop().create_future()
             self._receipts[pid] = fut
             self._playing = (role, pid)
             self._playing_text = text
-            env = await asyncio.get_running_loop().run_in_executor(None, self.dial.envelope, audio)
-            self.dial.set(role, "speaking", env)
-            self.mic.muted.add(role)
             try:
+                env = await asyncio.get_running_loop().run_in_executor(None, self.dial.envelope, audio)
+                if epoch != self._play_epoch[role]:
+                    return "stopped"
+                self.dial.set(role, "speaking", env)
+                self.mic.muted.add(role)
                 self.xz.send([{"role": role, "play_id": pid, "event": "start", "text": text},
                               {"role": role, "play_id": pid, "event": "audio", "data": base64.b64encode(audio).decode(),
                                "last": True}])
