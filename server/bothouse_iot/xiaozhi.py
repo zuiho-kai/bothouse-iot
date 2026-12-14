@@ -157,6 +157,7 @@ class Board:
         self.cancelled: set[str] = set()              # 已停的 play_id：还排在 inbox 里的同一播放作废
         self.volume: int | None = None                # 板子报上来的音量（0-100）；还没问到是 None
         self.mcp_id = 0
+        self.volume_lock = asyncio.Lock()
         self.mcp_wait: dict[int, asyncio.Future] = {}  # MCP 请求 id -> 等板子回包
         # 板子 hello 里报的屏幕（新固件才有，字段见 conest firmware/dial ScreenProfile::ToJson）；
         # 现在只记下来写日志，不据此改行为。老固件没有，是 None。
@@ -294,34 +295,55 @@ class XiaozhiServer:
         if b is None or b.ws.closed:
             self.log(f"[xiaozhi] {role} 没有板子在线，音量没调")
             return None
-        if volume is None:
-            await self._read_volume(b)   # 每次先读：板子上的音量键也会改音量，记着的可能过时
-            if b.volume is None:
-                self.log(f"[xiaozhi] {role} 的板子音量读不到，没调")
-                return None
-            volume = b.volume + step
-        v = max(VOLUME_MIN, min(VOLUME_MAX, int(volume)))
-        r = await self._mcp(b, "tools/call", {"name": "self.audio_speaker.set_volume", "arguments": {"volume": v}})
-        if r is None or "error" in r:
-            self.log(f"[xiaozhi] {role} 的板子没调成音量 {v}：{(r or {}).get('error', '没回包')}")
-            return None
-        old, b.volume = b.volume, v
-        self.log(f"[xiaozhi] {role} 的板子音量 {old} → {v}（板子回 {r.get('result')}）")
-        self.on_volume()
-        return v
+        async with b.volume_lock:
+            if volume is None:
+                current = await self.read_volume(b)
+                if current is None:
+                    return None
+                volume = current + step
+            target = max(VOLUME_MIN, min(VOLUME_MAX, int(volume)))
+            actual = await self.write_and_read_volume(b, target)
+            return actual if actual == target else None
 
-    async def _read_volume(self, b: Board) -> None:
+    def connected(self, board: Board) -> bool:
+        return self.by_role.get(board.role) is board and not board.ws.closed
+
+    async def write_and_read_volume(self, board: Board, target: int) -> int | None:
+        if not self.connected(board):
+            return None
+        board.volume = None
+        self.on_volume()
+        reply = await self._mcp(board, "tools/call", {"name": "self.audio_speaker.set_volume",
+                                                      "arguments": {"volume": target}})
+        if not reply or "error" in reply or not isinstance(reply.get("result"), dict) or reply["result"].get("isError"):
+            return None
+        return await self.read_volume(board)
+
+    async def read_volume(self, board: Board) -> int | None:
         """self.get_device_status 回包 result.content[0].text 是 JSON，audio_speaker.volume 是音量
         （main/mcp_server.cc 的 self.get_device_status 工具、main/boards/common/wifi_board.cc 第 306 行）。"""
-        r = await self._mcp(b, "tools/call", {"name": "self.get_device_status", "arguments": {}})
+        if not self.connected(board):
+            return None
+        reply = await self._mcp(board, "tools/call", {"name": "self.get_device_status", "arguments": {}})
+        if not self.connected(board):
+            return None
         try:
-            status = json.loads(r["result"]["content"][0]["text"])
-            b.volume = int(status["audio_speaker"]["volume"])
-        except (TypeError, KeyError, IndexError, ValueError) as e:
-            self.log(f"[xiaozhi] {b.role} 的板子状态读不出音量：{e!r} {str(r)[:200]}")
-            return
-        self.log(f"[xiaozhi] {b.role} 的板子当前音量 {b.volume}")
+            result = reply["result"]
+            if "error" in reply or not isinstance(result, dict) or result.get("isError"):
+                raise ValueError
+            status = json.loads(result["content"][0]["text"])
+            volume = status["audio_speaker"]["volume"]
+            if type(volume) is not int or not VOLUME_MIN <= volume <= VOLUME_MAX:
+                raise ValueError
+            board.volume = volume
+        except (TypeError, KeyError, IndexError, ValueError):
+            board.volume = None
         self.on_volume()
+        return board.volume
+
+    async def _read_volume(self, board: Board) -> None:
+        async with board.volume_lock:
+            await self.read_volume(board)
 
     async def _mcp(self, b: Board, method: str, params: dict) -> dict | None:
         """发一条 MCP 请求（JSON-RPC 2.0，外面包 {"type":"mcp","payload":...}，docs/mcp-protocol.md），等回包。"""
@@ -350,12 +372,16 @@ class XiaozhiServer:
             fut.set_result(payload)
 
     def _stop_all(self) -> None:
-        for b in list(self.by_role.values()):
-            if b.play is not None:
-                self._stop(b, b.play)
-            # 还排在 inbox 里没开始的也作废
-            while not b.inbox.empty():
-                b.cancelled.add(b.inbox.get_nowait().get("play_id"))
+        for board in list(self.by_role.values()):
+            self.stop_board(board)
+
+    def stop_board(self, board: Board) -> None:
+        if board.play is not None:
+            self._stop(board, board.play)
+        while not board.inbox.empty():
+            pending = board.inbox.get_nowait()
+            if pending.get("event") == "start":
+                self.on_receipt(pending.get("play_id"), "stopped")
 
     def _dispatch(self, frames: list[dict]) -> None:
         for f in frames:
@@ -705,6 +731,9 @@ class XiaozhiServer:
         finally:
             for t in tasks:
                 t.cancel()
+            for pending in b.mcp_wait.values():
+                if not pending.done():
+                    pending.set_result(None)
             if role is not None and self.by_role.get(role) is b:
                 del self.by_role[role]
                 self.on_mic_end(role)
